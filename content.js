@@ -27,11 +27,20 @@
   const isTopFrame = window === window.top;
 
   let hoverOverlay = null;
+  let overlayPreviewActive = false;
+  let videoObstructionActive = false;
+  let safeVideoPlacementSince = null;
+  let overlayBaseSize = null;
   let loadingSpinner = null;
   let currentImg = null;
   let currentTrigger = null;
   let hoverTimer = null;
   let noPopupTooltip = null;
+  let overlayPositionFrame = null;
+  let lastOverlayPositionCheck = 0;
+  let frameVideoReportTimer = null;
+  const frameVideoReportId = Math.random().toString(36).slice(2);
+  const remoteVideoRects = new Map();
   let HOVER_DELAY = 300; // default; will be overridden by settings
   let ENABLE_ANIMATIONS = true; // default; will be overridden by settings
   let customRules = []; // Custom rules for finding higher-quality images
@@ -1704,75 +1713,292 @@
     return null;
   }
 
-  // Position the overlay relative to the cursor
-  function positionOverlay(overlay, mouseX, mouseY) {
-    // In locked zoom mode, the overlay is fixed; don't follow the mouse
-    if (lockedZoomMode) return;
+  /**
+   * Finds visible, actively playing videos that intersect the viewport.
+   *
+   * @returns {Array<DOMRect>} The visible viewport rectangles of playing videos.
+   * @example
+   * ```js
+   * const occupiedRegions = getPlayingVideoRects();
+   * ```
+   */
+  /**
+   * Finds visible, actively playing videos in the current frame.
+   *
+   * @returns {Array<Object>} Video rectangles clipped to the current viewport.
+   * @example
+   * ```js
+   * const frameVideos = getLocalPlayingVideoRects();
+   * ```
+   */
+  function getLocalPlayingVideoRects() {
+    return Array.from(document.querySelectorAll('video'))
+      .filter(video => !video.paused && !video.ended)
+      .map(video => {
+        const rect = video.getBoundingClientRect();
+        const style = window.getComputedStyle(video);
+        if (
+          rect.width <= 0 ||
+          rect.height <= 0 ||
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          Number(style.opacity) === 0 ||
+          rect.right <= 0 ||
+          rect.bottom <= 0 ||
+          rect.left >= window.innerWidth ||
+          rect.top >= window.innerHeight
+        ) {
+          return null;
+        }
+        return {
+          left: Math.max(0, rect.left),
+          top: Math.max(0, rect.top),
+          right: Math.min(window.innerWidth, rect.right),
+          bottom: Math.min(window.innerHeight, rect.bottom),
+        };
+      })
+      .filter(rect => rect && rect.right > rect.left && rect.bottom > rect.top);
+  }
+
+  /**
+   * Collects playing video rectangles from this page and embedded frames.
+   *
+   * @returns {Array<Object>} Visible video rectangles in the top-frame viewport.
+   * @example
+   * ```js
+   * const occupiedRegions = getPlayingVideoRects();
+   * ```
+   */
+  function getPlayingVideoRects() {
+    const now = Date.now();
+    for (const [frameId, report] of remoteVideoRects) {
+      if (now - report.updatedAt > 1000) {
+        remoteVideoRects.delete(frameId);
+      }
+    }
+    return [
+      ...getLocalPlayingVideoRects(),
+      ...Array.from(remoteVideoRects.values()).flatMap(report => report.rects),
+    ];
+  }
+
+  /**
+   * Sends this frame's playing-video geometry to its parent for popup placement.
+   *
+   * @returns {void}
+   * @example
+   * ```js
+   * reportFrameVideoRects();
+   * ```
+   */
+  function reportFrameVideoRects() {
+    if (isTopFrame) return;
+    const rects = getLocalPlayingVideoRects();
+    window.parent.postMessage(
+      {
+        type: 'imagus:playing-video-rects',
+        frameId: frameVideoReportId,
+        rects,
+        updatedAt: Date.now(),
+      },
+      '*',
+    );
+    if (rects.length && frameVideoReportTimer === null) {
+      frameVideoReportTimer = window.setInterval(reportFrameVideoRects, 250);
+    } else if (!rects.length && frameVideoReportTimer !== null) {
+      window.clearInterval(frameVideoReportTimer);
+      frameVideoReportTimer = null;
+    }
+  }
+
+  /**
+   * Relays descendant-frame video geometry into this frame's viewport.
+   *
+   * @param {MessageEvent} event - The message sent by a child frame.
+   * @returns {void}
+   * @example
+   * ```js
+   * window.addEventListener('message', handleNestedFrameVideoRects);
+   * ```
+   */
+  function handleNestedFrameVideoRects(event) {
+    const report = event.data;
+    if (
+      !report ||
+      report.type !== 'imagus:playing-video-rects' ||
+      typeof report.frameId !== 'string' ||
+      !Array.isArray(report.rects)
+    ) {
+      return;
+    }
+    const frame = Array.from(document.querySelectorAll('iframe, frame')).find(
+      element => element.contentWindow === event.source,
+    );
+    if (!frame) return;
+
+    const frameRect = frame.getBoundingClientRect();
+    const scaleX = frame.clientWidth ? frameRect.width / frame.clientWidth : 1;
+    const scaleY = frame.clientHeight
+      ? frameRect.height / frame.clientHeight
+      : 1;
+    const offsetX = frameRect.left + frame.clientLeft * scaleX;
+    const offsetY = frameRect.top + frame.clientTop * scaleY;
+    const rects = report.rects
+      .filter(
+        rect =>
+          Number.isFinite(rect.left) &&
+          Number.isFinite(rect.top) &&
+          Number.isFinite(rect.right) &&
+          Number.isFinite(rect.bottom),
+      )
+      .map(rect => ({
+        left: Math.max(0, offsetX + rect.left * scaleX),
+        top: Math.max(0, offsetY + rect.top * scaleY),
+        right: Math.min(window.innerWidth, offsetX + rect.right * scaleX),
+        bottom: Math.min(window.innerHeight, offsetY + rect.bottom * scaleY),
+      }))
+      .filter(rect => rect.right > rect.left && rect.bottom > rect.top);
+
+    if (isTopFrame) {
+      if (rects.length) {
+        remoteVideoRects.set(report.frameId, {
+          rects,
+          updatedAt: Date.now(),
+        });
+      } else {
+        remoteVideoRects.delete(report.frameId);
+      }
+      if (overlayPreviewActive && currentImg) {
+        updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
+      }
+      return;
+    }
+
+    window.parent.postMessage({ ...report, rects, updatedAt: Date.now() }, '*');
+  }
+
+  /**
+   * Checks whether two rectangles overlap, including an optional safety gap.
+   *
+   * @param {Object} first - The first rectangle with left, top, right, and bottom values.
+   * @param {Object} second - The second rectangle with left, top, right, and bottom values.
+   * @param {number} [gap=0] - Extra spacing required between the rectangles.
+   * @returns {boolean} Whether the rectangles overlap or violate the safety gap.
+   * @example
+   * ```js
+   * const overlaps = rectanglesOverlap(popupRect, videoRect, 8);
+   * ```
+   */
+  function rectanglesOverlap(first, second, gap = 0) {
+    return (
+      first.left < second.right + gap &&
+      first.right > second.left - gap &&
+      first.top < second.bottom + gap &&
+      first.bottom > second.top - gap
+    );
+  }
+
+  /**
+   * Positions the overlay near the cursor without covering a playing video.
+   *
+   * @param {HTMLElement} overlay - The overlay to position.
+   * @param {number} mouseX - The preferred horizontal cursor coordinate.
+   * @param {number} mouseY - The preferred vertical cursor coordinate.
+   * @param {Array<Object>} [playingVideos] - Already collected playing-video rectangles.
+   * @returns {boolean} Whether an unobstructed position was found.
+   * @example
+   * ```js
+   * if (!positionOverlay(hoverOverlay, event.clientX, event.clientY)) {
+   *   showVideoObstructionTooltip(event.clientX, event.clientY);
+   * }
+   * ```
+   */
+  function positionOverlay(
+    overlay,
+    mouseX,
+    mouseY,
+    playingVideos = getPlayingVideoRects(),
+  ) {
     const overlayRect = overlay.getBoundingClientRect();
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
-    const scrollX = window.pageXOffset || document.documentElement.scrollLeft;
-    const scrollY = window.pageYOffset || document.documentElement.scrollTop;
+    const overlayStyle = window.getComputedStyle(overlay);
 
     const margin = 15; // Distance from cursor and screen edges
-    const overlayWidth = overlayRect.width;
-    const overlayHeight = overlayRect.height;
+    const videoClearance = 8;
+    const specifiedWidth = parseFloat(overlay.style.width) || 0;
+    const specifiedHeight = parseFloat(overlay.style.height) || 0;
+    const borderAndPaddingWidth =
+      (parseFloat(overlayStyle.borderLeftWidth) || 0) +
+      (parseFloat(overlayStyle.borderRightWidth) || 0) +
+      (parseFloat(overlayStyle.paddingLeft) || 0) +
+      (parseFloat(overlayStyle.paddingRight) || 0);
+    const borderAndPaddingHeight =
+      (parseFloat(overlayStyle.borderTopWidth) || 0) +
+      (parseFloat(overlayStyle.borderBottomWidth) || 0) +
+      (parseFloat(overlayStyle.paddingTop) || 0) +
+      (parseFloat(overlayStyle.paddingBottom) || 0);
+    const overlayWidth =
+      overlayRect.width ||
+      (overlayStyle.boxSizing === 'border-box'
+        ? specifiedWidth
+        : specifiedWidth + borderAndPaddingWidth);
+    const overlayHeight =
+      overlayRect.height ||
+      (overlayStyle.boxSizing === 'border-box'
+        ? specifiedHeight
+        : specifiedHeight + borderAndPaddingHeight);
 
-    // Calculate initial position (15px to the right of cursor, centered vertically)
-    let left = mouseX + margin;
-    let top = mouseY - overlayHeight / 2;
+    let left = lockedZoomMode
+      ? overlayRect.left || parseFloat(overlay.style.left) || margin
+      : mouseX + margin;
+    let top = lockedZoomMode
+      ? overlayRect.top || parseFloat(overlay.style.top) || margin
+      : mouseY - overlayHeight / 2;
 
-    // Horizontal positioning with fallback options
-    if (left + overlayWidth > viewportWidth - margin) {
-      // Try positioning to the left of cursor
-      const leftPosition = mouseX - overlayWidth - margin;
-      if (leftPosition >= margin) {
-        left = leftPosition;
-      } else {
-        // If neither side works, center horizontally and ensure it fits
-        left = Math.max(
-          margin,
-          Math.min(
-            viewportWidth - overlayWidth - margin,
-            (viewportWidth - overlayWidth) / 2,
-          ),
-        );
+    if (!lockedZoomMode) {
+      if (left + overlayWidth > viewportWidth - margin) {
+        const leftPosition = mouseX - overlayWidth - margin;
+        if (leftPosition >= margin) {
+          left = leftPosition;
+        } else {
+          left = Math.max(
+            margin,
+            Math.min(
+              viewportWidth - overlayWidth - margin,
+              (viewportWidth - overlayWidth) / 2,
+            ),
+          );
+        }
       }
-    }
 
-    // Ensure left position is not negative
-    left = Math.max(margin, left);
+      left = Math.max(margin, left);
 
-    // Vertical positioning with fallback options
-    if (top < margin) {
-      // Too high, position below cursor
-      top = mouseY + margin;
-      if (top + overlayHeight > viewportHeight - margin) {
-        // If below cursor also doesn't fit, center vertically
-        top = Math.max(
-          margin,
-          Math.min(
-            viewportHeight - overlayHeight - margin,
-            (viewportHeight - overlayHeight) / 2,
-          ),
-        );
-      }
-    } else if (top + overlayHeight > viewportHeight - margin) {
-      // Too low, position above cursor
-      top = mouseY - overlayHeight - margin;
       if (top < margin) {
-        // If above cursor also doesn't fit, center vertically
-        top = Math.max(
-          margin,
-          Math.min(
-            viewportHeight - overlayHeight - margin,
-            (viewportHeight - overlayHeight) / 2,
-          ),
-        );
+        top = mouseY + margin;
+        if (top + overlayHeight > viewportHeight - margin) {
+          top = Math.max(
+            margin,
+            Math.min(
+              viewportHeight - overlayHeight - margin,
+              (viewportHeight - overlayHeight) / 2,
+            ),
+          );
+        }
+      } else if (top + overlayHeight > viewportHeight - margin) {
+        top = mouseY - overlayHeight - margin;
+        if (top < margin) {
+          top = Math.max(
+            margin,
+            Math.min(
+              viewportHeight - overlayHeight - margin,
+              (viewportHeight - overlayHeight) / 2,
+            ),
+          );
+        }
       }
     }
 
-    // Final bounds check to ensure overlay stays within viewport
     left = Math.max(
       margin,
       Math.min(left, viewportWidth - overlayWidth - margin),
@@ -1782,11 +2008,329 @@
       Math.min(top, viewportHeight - overlayHeight - margin),
     );
 
+    if (playingVideos.length > 0) {
+      const maxLeft = viewportWidth - overlayWidth - margin;
+      const maxTop = viewportHeight - overlayHeight - margin;
+      if (maxLeft < margin || maxTop < margin) return false;
+
+      const candidateLefts = new Set([left, margin, maxLeft]);
+      const candidateTops = new Set([top, margin, maxTop]);
+      if (!lockedZoomMode) {
+        candidateLefts.add(
+          Math.max(margin, Math.min(mouseX - overlayWidth - margin, maxLeft)),
+        );
+        candidateTops.add(Math.max(margin, Math.min(mouseY + margin, maxTop)));
+        candidateTops.add(
+          Math.max(margin, Math.min(mouseY - overlayHeight - margin, maxTop)),
+        );
+      }
+
+      for (const videoRect of playingVideos) {
+        candidateLefts.add(
+          Math.max(
+            margin,
+            Math.min(videoRect.left - overlayWidth - videoClearance, maxLeft),
+          ),
+        );
+        candidateLefts.add(
+          Math.max(
+            margin,
+            Math.min(videoRect.right + videoClearance, maxLeft),
+          ),
+        );
+        candidateTops.add(
+          Math.max(
+            margin,
+            Math.min(videoRect.top - overlayHeight - videoClearance, maxTop),
+          ),
+        );
+        candidateTops.add(
+          Math.max(
+            margin,
+            Math.min(videoRect.bottom + videoClearance, maxTop),
+          ),
+        );
+      }
+
+      const candidates = [];
+      for (const candidateLeft of candidateLefts) {
+        for (const candidateTop of candidateTops) {
+          const candidate = {
+            left: candidateLeft,
+            top: candidateTop,
+            right: candidateLeft + overlayWidth,
+            bottom: candidateTop + overlayHeight,
+          };
+          if (
+            playingVideos.every(
+              videoRect =>
+                !rectanglesOverlap(candidate, videoRect, videoClearance),
+            )
+          ) {
+            candidates.push(candidate);
+          }
+        }
+      }
+
+      if (candidates.length === 0) return false;
+      candidates.sort(
+        (first, second) =>
+          Math.abs(first.left - left) +
+          Math.abs(first.top - top) -
+          (Math.abs(second.left - left) + Math.abs(second.top - top)),
+      );
+      left = candidates[0].left;
+      top = candidates[0].top;
+    }
+
     overlay.style.left = left + 'px';
     overlay.style.top = top + 'px';
+    return true;
   }
 
-  // Show the enlarged image
+  /**
+   * Resizes the active preview while keeping its image dimensions in sync.
+   *
+   * @param {number} width - The content width in CSS pixels.
+   * @param {number} height - The content height in CSS pixels.
+   * @returns {void}
+   * @example
+   * ```js
+   * setOverlaySize(overlayBaseSize.width * 0.75, overlayBaseSize.height * 0.75);
+   * ```
+   */
+  function setOverlaySize(width, height) {
+    if (!hoverOverlay) return;
+    hoverOverlay.style.width = width + 'px';
+    hoverOverlay.style.height = height + 'px';
+    const overlayImg = hoverOverlay.querySelector('img');
+    if (overlayImg) {
+      overlayImg.style.width = width + 'px';
+      overlayImg.style.height = height + 'px';
+    }
+  }
+
+  /**
+   * Finds the largest preview size that fits without covering a playing video.
+   *
+   * @param {number} mouseX - The preferred horizontal cursor coordinate.
+   * @param {number} mouseY - The preferred vertical cursor coordinate.
+   * @returns {boolean} Whether a full-size or reduced preview fits.
+   * @example
+   * ```js
+   * const fits = positionOverlayWithinVideoFreeSpace(mouseX, mouseY);
+   * ```
+   */
+  function positionOverlayWithinVideoFreeSpace(mouseX, mouseY) {
+    if (!hoverOverlay || !overlayBaseSize) return false;
+
+    const previousVisibility = hoverOverlay.style.visibility;
+    hoverOverlay.style.visibility = 'hidden';
+    try {
+      const playingVideos = getPlayingVideoRects();
+      setOverlaySize(overlayBaseSize.width, overlayBaseSize.height);
+      if (positionOverlay(hoverOverlay, mouseX, mouseY, playingVideos)) {
+        return true;
+      }
+      if (playingVideos.length === 0) return false;
+
+      const minimumScale = Math.min(
+        1,
+        Math.max(100 / overlayBaseSize.width, 75 / overlayBaseSize.height),
+      );
+      setOverlaySize(
+        overlayBaseSize.width * minimumScale,
+        overlayBaseSize.height * minimumScale,
+      );
+      if (!positionOverlay(hoverOverlay, mouseX, mouseY, playingVideos)) {
+        setOverlaySize(overlayBaseSize.width, overlayBaseSize.height);
+        return false;
+      }
+
+      let smallestFittingScale = minimumScale;
+      let largestAttemptedScale = 1;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const scale = (smallestFittingScale + largestAttemptedScale) / 2;
+        setOverlaySize(
+          overlayBaseSize.width * scale,
+          overlayBaseSize.height * scale,
+        );
+        if (positionOverlay(hoverOverlay, mouseX, mouseY, playingVideos)) {
+          smallestFittingScale = scale;
+        } else {
+          largestAttemptedScale = scale;
+        }
+      }
+
+      setOverlaySize(
+        overlayBaseSize.width * smallestFittingScale,
+        overlayBaseSize.height * smallestFittingScale,
+      );
+      return positionOverlay(hoverOverlay, mouseX, mouseY, playingVideos);
+    } finally {
+      hoverOverlay.style.visibility = previousVisibility;
+    }
+  }
+
+  /**
+   * Shows or hides the overlay based on whether a safe position is available.
+   *
+   * @param {number} mouseX - The preferred horizontal cursor coordinate.
+   * @param {number} mouseY - The preferred vertical cursor coordinate.
+   * @returns {boolean} Whether the overlay was placed without covering video.
+   * @example
+   * ```js
+   * updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
+   * ```
+   */
+  function updateOverlayPosition(mouseX, mouseY) {
+    if (!overlayPreviewActive) return false;
+    if (
+      !hoverOverlay ||
+      !positionOverlayWithinVideoFreeSpace(mouseX, mouseY)
+    ) {
+      videoObstructionActive = true;
+      safeVideoPlacementSince = null;
+      if (hoverOverlay) {
+        exitLockedZoomMode();
+        hoverOverlay.style.display = 'none';
+        hoverOverlay.style.visibility = 'hidden';
+        hoverOverlay.style.opacity = '0';
+      }
+      setOverlayLoading(false);
+      showVideoObstructionTooltip(mouseX, mouseY);
+      return false;
+    }
+
+    if (videoObstructionActive) {
+      if (safeVideoPlacementSince === null) {
+        safeVideoPlacementSince = Date.now();
+      }
+      if (Date.now() - safeVideoPlacementSince < 350) {
+        showVideoObstructionTooltip(mouseX, mouseY);
+        return false;
+      }
+      videoObstructionActive = false;
+      safeVideoPlacementSince = null;
+    }
+
+    hideNoPopupIndicator(currentImg);
+    const overlayImg = hoverOverlay.querySelector('img');
+    if (overlayImg && overlayImg.complete && overlayImg.naturalWidth) {
+      hoverOverlay.style.display = 'block';
+      hoverOverlay.style.visibility = 'visible';
+      hoverOverlay.style.opacity = '1';
+      overlayImg.style.opacity = '1';
+      setOverlayLoading(false);
+    }
+    return true;
+  }
+
+  /**
+   * Rechecks overlay placement while a preview is active, including layout changes.
+   *
+   * @returns {void}
+   * @example
+   * ```js
+   * startOverlayPositionMonitor();
+   * ```
+   */
+  function startOverlayPositionMonitor() {
+    if (overlayPositionFrame !== null || !isTopFrame) return;
+
+    const monitor = timestamp => {
+      overlayPositionFrame = requestAnimationFrame(monitor);
+      if (!overlayPreviewActive || !currentImg || !hoverOverlay) return;
+      if (timestamp - lastOverlayPositionCheck < 150) return;
+      lastOverlayPositionCheck = timestamp;
+      updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
+    };
+    overlayPositionFrame = requestAnimationFrame(monitor);
+  }
+
+  /**
+   * Stops the overlay's periodic placement checks.
+   *
+   * @returns {void}
+   * @example
+   * ```js
+   * stopOverlayPositionMonitor();
+   * ```
+   */
+  function stopOverlayPositionMonitor() {
+    if (overlayPositionFrame === null) return;
+    cancelAnimationFrame(overlayPositionFrame);
+    overlayPositionFrame = null;
+  }
+
+  /**
+   * Displays an error tooltip when every possible overlay position is obstructed.
+   *
+   * @param {number} mouseX - The horizontal cursor coordinate.
+   * @param {number} mouseY - The vertical cursor coordinate.
+   * @returns {void}
+   * @example
+   * ```js
+   * showVideoObstructionTooltip(event.clientX, event.clientY);
+   * ```
+   */
+  function showVideoObstructionTooltip(mouseX, mouseY) {
+    if (!noPopupTooltip) {
+      noPopupTooltip = createNoPopupTooltip();
+    }
+    noPopupTooltip.textContent =
+      'Preview hidden:\nno clear space\naround the playing video.';
+    const margin = 8;
+    const tooltipWidth = noPopupTooltip.offsetWidth || 280;
+    const tooltipHeight = noPopupTooltip.offsetHeight || 28;
+    noPopupTooltip.style.left =
+      Math.max(
+        margin,
+        Math.min(mouseX + 12, window.innerWidth - tooltipWidth - margin),
+      ) + 'px';
+    noPopupTooltip.style.top =
+      Math.max(
+        margin,
+        Math.min(mouseY + 12, window.innerHeight - tooltipHeight - margin),
+      ) + 'px';
+    noPopupTooltip.style.display = 'block';
+  }
+
+  /**
+   * Repositions the overlay immediately when video playback changes.
+   *
+   * @param {Event} event - The captured media playback event.
+   * @returns {void}
+   * @example
+   * ```js
+   * document.addEventListener('play', handleVideoPlaybackChange, true);
+   * ```
+   */
+  function handleVideoPlaybackChange(event) {
+    reportFrameVideoRects();
+    if (
+      event.target instanceof HTMLVideoElement &&
+      overlayPreviewActive &&
+      currentImg &&
+      hoverOverlay
+    ) {
+      updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
+    }
+  }
+
+  /**
+   * Loads and displays an enlarged image, subject to video-aware positioning.
+   *
+   * @param {HTMLImageElement} img - The source image or temporary image element.
+   * @param {number} mouseX - The horizontal cursor coordinate.
+   * @param {number} mouseY - The vertical cursor coordinate.
+   * @param {string|Array<string>|Object|null} [customUrl=null] - An optional custom image URL or gallery.
+   * @returns {void}
+   * @example
+   * ```js
+   * showEnlargedImage(image, event.clientX, event.clientY);
+   * ```
+   */
   function showEnlargedImage(img, mouseX, mouseY, customUrl = null) {
     if (!hoverOverlay) {
       hoverOverlay = createOverlay();
@@ -1795,8 +2339,10 @@
     // If we're in an iframe, we can't display the UI
     if (!hoverOverlay) return;
 
+    overlayPreviewActive = true;
     lastHoverMouseX = mouseX;
     lastHoverMouseY = mouseY;
+    startOverlayPositionMonitor();
 
     // Reset zoom level when showing a new image
     currentZoomLevel = 1;
@@ -1878,13 +2424,14 @@
       hoverOverlay.style.height = displayHeight + 'px';
       overlayImg.style.width = displayWidth + 'px';
       overlayImg.style.height = displayHeight + 'px';
+      overlayBaseSize = { width: displayWidth, height: displayHeight };
     }
 
     // Set a reasonable size immediately, position, then refine after load
     applySize(bestDimensions?.width || 0, bestDimensions?.height || 0);
     hoverOverlay.style.display = 'block';
     hoverOverlay.style.visibility = 'hidden';
-    positionOverlay(hoverOverlay, mouseX, mouseY);
+    updateOverlayPosition(mouseX, mouseY);
     hoverOverlay.style.opacity = '0';
 
     // Handlers must be set before src assignment (cached images can load very fast)
@@ -1892,11 +2439,7 @@
       delete overlayImg.dataset.hasFallbackAttempt;
       applySize(overlayImg.naturalWidth, overlayImg.naturalHeight);
       hoverOverlay.offsetHeight;
-      positionOverlay(hoverOverlay, mouseX, mouseY);
-      setOverlayLoading(false);
-      hoverOverlay.style.visibility = 'visible';
-      overlayImg.style.opacity = '1';
-      hoverOverlay.style.opacity = '1';
+      updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
     };
 
     overlayImg.onerror = () => {
@@ -1924,11 +2467,7 @@
     if (overlayImg.complete && overlayImg.naturalWidth) {
       applySize(overlayImg.naturalWidth, overlayImg.naturalHeight);
       hoverOverlay.offsetHeight;
-      positionOverlay(hoverOverlay, mouseX, mouseY);
-      setOverlayLoading(false);
-      hoverOverlay.style.visibility = 'visible';
-      overlayImg.style.opacity = '1';
-      hoverOverlay.style.opacity = '1';
+      updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
     }
   }
 
@@ -1954,7 +2493,16 @@
     return tooltip;
   }
 
-  // Show visual indicator for images that won't be enlarged
+  /**
+   * Shows the existing no-enlargement indicator and its explanatory tooltip.
+   *
+   * @param {HTMLImageElement} img - The image that is already at optimal size.
+   * @returns {void}
+   * @example
+   * ```js
+   * showNoPopupIndicator(image);
+   * ```
+   */
   function showNoPopupIndicator(img) {
     console.log(
       'Showing no-popup indicator for image:',
@@ -1972,6 +2520,7 @@
     if (!noPopupTooltip) {
       noPopupTooltip = createNoPopupTooltip();
     }
+    noPopupTooltip.textContent = 'Image already at optimal size';
 
     const rect = img.getBoundingClientRect();
     const scrollX = window.pageXOffset || document.documentElement.scrollLeft;
@@ -1993,8 +2542,20 @@
     }
   }
 
-  // Hide the enlarged image
+  /**
+   * Hides the preview and clears its active trigger and tooltip state.
+   *
+   * @returns {void}
+   * @example
+   * ```js
+   * hideEnlargedImage();
+   * ```
+   */
   function hideEnlargedImage() {
+    overlayPreviewActive = false;
+    videoObstructionActive = false;
+    safeVideoPlacementSince = null;
+    stopOverlayPositionMonitor();
     exitLockedZoomMode();
     if (hoverOverlay) {
       const overlayImg = hoverOverlay.querySelector('img');
@@ -2516,12 +3077,23 @@
     }
   }
 
-  // Handle mouse move to update overlay position
+  /**
+   * Updates the active preview position as the pointer moves.
+   *
+   * @param {MouseEvent} event - The pointer movement event.
+   * @returns {void}
+   * @example
+   * ```js
+   * handleImageMouseMove(event);
+   * ```
+   */
   function handleImageMouseMove(event) {
     // In locked zoom mode, do not reposition the overlay
     if (lockedZoomMode) return;
-    if (hoverOverlay && hoverOverlay.style.display === 'block') {
-      positionOverlay(hoverOverlay, event.clientX, event.clientY);
+    lastHoverMouseX = event.clientX;
+    lastHoverMouseY = event.clientY;
+    if (overlayPreviewActive && hoverOverlay) {
+      updateOverlayPosition(event.clientX, event.clientY);
     }
   }
 
@@ -2584,8 +3156,22 @@
     return binding.combo === normalized.combo;
   }
 
-  // Initialize the extension
+  /**
+   * Installs content-script event handlers and reports embedded-frame video geometry.
+   *
+   * @returns {void}
+   * @example
+   * ```js
+   * init();
+   * ```
+   */
   function init() {
+    window.addEventListener('message', handleNestedFrameVideoRects);
+    reportFrameVideoRects();
+    ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(type => {
+      document.addEventListener(type, handleVideoPlaybackChange, true);
+    });
+
     // Use event delegation for better performance
     document.addEventListener(
       'mouseenter',
@@ -2687,10 +3273,10 @@
         if (loadingSpinner && loadingSpinner.style.display === 'flex') {
           positionSpinner(event.clientX, event.clientY);
         }
-        if (hoverOverlay && hoverOverlay.style.display === 'block') {
-          if (isActiveTrigger) {
-            positionOverlay(hoverOverlay, event.clientX, event.clientY);
-          }
+        if (overlayPreviewActive && hoverOverlay && isActiveTrigger) {
+          lastHoverMouseX = event.clientX;
+          lastHoverMouseY = event.clientY;
+          updateOverlayPosition(event.clientX, event.clientY);
         } else if (
           event.target.tagName === 'IMG' &&
           event.target === currentImg
@@ -2987,17 +3573,9 @@
 
     // Reposition overlay on window resize to keep it in bounds
     window.addEventListener('resize', function () {
-      if (
-        hoverOverlay &&
-        hoverOverlay.style.display === 'block' &&
-        currentImg
-      ) {
+      if (hoverOverlay && overlayPreviewActive && currentImg) {
         if (lockedZoomMode) return;
-        // Get current mouse position from the last known position or center of viewport
-        const rect = currentImg.getBoundingClientRect();
-        const mouseX = rect.left + rect.width / 2;
-        const mouseY = rect.top + rect.height / 2;
-        positionOverlay(hoverOverlay, mouseX, mouseY);
+        updateOverlayPosition(lastHoverMouseX, lastHoverMouseY);
       }
     });
   }

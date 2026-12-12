@@ -7,6 +7,7 @@ A Chromium Manifest V3 extension that displays larger images when hovering over 
 - 🔍 **Smart Detection**: Only shows enlarged images for photos that are displayed smaller than their natural size
 - ⚡ **Fast & Lightweight**: Minimal performance impact with efficient event handling
 - 🎯 **Precise Positioning**: Intelligent positioning that adapts to screen edges
+- 🎬 **Video-aware Previews**: Positions previews away from playing videos, including embedded videos and videos that start while a preview is open
 - 🌙 **Dark Mode Support**: Automatically adapts to system theme preferences
 - ⌨️ **Shortcuts + Locked Zoom**: Assign keyboard/mouse shortcuts to toggle locked zoom, zoom in/out; press Escape to hide
 - �️ **Image Editing**: Crop, rotate, flip, and resize images directly in locked zoom mode with the edit button
@@ -23,12 +24,13 @@ A Chromium Manifest V3 extension that displays larger images when hovering over 
 1. **Detection**: When you hover over an image, the extension checks if it's displayed smaller than its natural dimensions
 2. **Threshold**: Only images scaled down by more than 20% trigger the enlargement
 3. **Display**: After a 300ms delay, the full-size image appears near your cursor
-4. **Positioning**: The overlay intelligently positions itself to stay within the viewport
-5. **Zoom**: Toggle locked zoom mode via shortcut; pan with drag and zoom using shortcuts or mouse wheel
-6. **Edit**: When in locked zoom mode, click the edit button (✏️) in the toolbar to open the image editor
-7. **Hide**: Moving away, scrolling, clicking, or pressing Escape hides the overlay
-8. **Custom Rules**: When an element matches a custom rule: first try Target Page extraction (if configured), otherwise run the rule's Custom JavaScript
-9. **IFrames**: The extension works on images inside iframes—all UI elements appear in the main page for a consistent experience
+4. **Positioning**: The overlay stays within the viewport and avoids visible videos that are playing, including videos in embedded frames
+5. **Playback changes**: If a video starts while the preview is open, the overlay moves to a clear area and shrinks if needed; only when even a small preview cannot fit is it hidden with an error tooltip
+6. **Zoom**: Toggle locked zoom mode via shortcut; pan with drag and zoom using shortcuts or mouse wheel
+7. **Edit**: When in locked zoom mode, click the edit button (✏️) in the toolbar to open the image editor
+8. **Hide**: Moving away, scrolling, clicking, or pressing Escape hides the overlay
+9. **Custom Rules**: When an element matches a custom rule: first try Target Page extraction (if configured), otherwise run the rule's Custom JavaScript
+10. **IFrames**: The extension works on images inside iframes—all UI elements appear in the main page for a consistent experience
 
 ### Image Editing
 
@@ -113,10 +115,18 @@ imagus/
 - **Keyboard**: Press `Esc` to quickly hide any enlarged image
 - **Scrolling**: Scroll to automatically hide overlays
 
+### Video-aware Preview Example
+
+1. Start a video on the page (including one embedded in a frame), then hover an image to open its preview.
+2. The preview is placed in a clear area instead of covering the playing video.
+3. If a video starts after the preview is already open, the preview moves. If there is no clear area large enough, the preview hides and shows an error tooltip.
+4. If the full preview does not fit, it shrinks to use the available video-free space; the tooltip does not reserve space. If even a small preview cannot fit, the tooltip explains why. Pause the video or make room on the page while keeping the image hovered; the preview can expand again when more space is available.
+
 ### Troubleshooting
 
 - **No Enlargement**: The image might already be displayed at its natural size
 - **Positioning Issues**: Try moving to a different area of the image
+- **Preview Hidden During Video Playback**: The preview moves away from playing videos and shrinks to fit available space. If even a small preview cannot fit, it stays hidden and shows a tooltip; pause or move the video to make space.
 - **Performance**: The extension uses minimal resources, but you can disable it on specific sites if needed
 
 ## Development
