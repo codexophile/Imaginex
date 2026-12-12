@@ -2185,6 +2185,7 @@
    */
   function updateOverlayPosition(mouseX, mouseY) {
     if (!overlayPreviewActive) return false;
+    if (lockedZoomMode) return true;
     if (
       !hoverOverlay ||
       !positionOverlayWithinVideoFreeSpace(mouseX, mouseY)
